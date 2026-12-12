@@ -17,6 +17,7 @@ import json
 from pathlib import Path
 import struct
 import sys
+import tempfile
 
 def parse_args():
     parser = argparse.ArgumentParser(description="Convert CrisprClamp count output to a TSV table.")
@@ -28,6 +29,59 @@ def parse_args():
     parser.add_argument("--jsonl", help="Path to JSONL count file (raw-counts.jsonl)")
     parser.add_argument("--output", required=True, help="Path to output TSV table")
     return parser.parse_args()
+
+def unique_fields(pairs):
+    record = {}
+    for key, value in pairs:
+        if key in record:
+            raise ValueError(f"duplicate JSON field {key!r}")
+        record[key] = value
+    return record
+
+
+def export_jsonl(jsonl_path, constructs_path, out_path):
+    for source in (jsonl_path, constructs_path):
+        if out_path.exists() and source.samefile(out_path):
+            raise ValueError("output must differ from both inputs")
+    counts = {}
+    with jsonl_path.open(encoding="utf-8") as stream:
+        for number, line in enumerate(stream, 1):
+            if not line.strip():
+                continue
+            row = json.loads(line, object_pairs_hook=unique_fields)
+            if not isinstance(row, dict) or row.get("row_kind", "construct") != "construct":
+                raise ValueError(f"expected a construct record on JSONL line {number}")
+            cid, values = row.get("row_id"), row.get("counts")
+            if not isinstance(cid, str) or not cid.strip() or cid in counts:
+                raise ValueError(f"missing or duplicate row_id on JSONL line {number}")
+            if (not isinstance(values, list) or len(values) != 1
+                    or type(values[0]) is not int or not 0 <= values[0] < 2**64):
+                raise ValueError(f"expected one unsigned 64-bit count for {cid!r}")
+            counts[cid] = values[0]
+    if not counts:
+        raise ValueError("empty JSONL count file")
+
+    # Consume each ID once. Publish only after checking both sides of the join.
+    total = len(counts)
+    with tempfile.TemporaryDirectory(dir=out_path.parent) as directory:
+        staged = Path(directory) / "counts.tsv"
+        with constructs_path.open(encoding="utf-8") as source, staged.open("w", encoding="utf-8") as out:
+            out.write("construct_id\tguide_a\tguide_b\tcount\n")
+            for number, line in enumerate(source, 1):
+                if not line.strip():
+                    continue
+                fields = line.rstrip("\r\n").split("\t")
+                if len(fields) < 3 or not all(field.strip() for field in fields[:3]):
+                    raise ValueError(f"invalid constructs.tsv line {number}")
+                cid, ga, gb = fields[:3]
+                if cid not in counts:
+                    raise ValueError(f"missing count or duplicate construct {cid!r}")
+                out.write(f"{cid}\t{ga}\t{gb}\t{counts.pop(cid)}\n")
+        if counts:
+            raise ValueError(f"unexpected count for {next(iter(counts))!r}")
+        staged.replace(out_path)
+    return total
+
 
 def main():
     args = parse_args()
@@ -43,31 +97,10 @@ def main():
         if not constructs_path.exists():
             sys.exit(f"Error: constructs file not found: {constructs_path}")
 
-        counts_map = {}
-        with jsonl_path.open("r", encoding="utf-8") as fj:
-            for line in fj:
-                line = line.strip()
-                if not line:
-                    continue
-                row = json.loads(line)
-                cid = row.get("row_id")
-                c_val = row.get("counts", [0])[0]
-                counts_map[cid] = c_val
-
-        total_rows = 0
-        with constructs_path.open("r", encoding="utf-8") as fc, out_path.open("w", encoding="utf-8") as fo:
-            fo.write("construct_id\tguide_a\tguide_b\tcount\n")
-            for line in fc:
-                line = line.strip()
-                if not line:
-                    continue
-                parts = line.split("\t")
-                if len(parts) < 3:
-                    sys.exit(f"Error: invalid constructs.tsv line: {line}")
-                cid, ga, gb = parts[0], parts[1], parts[2]
-                cnt = counts_map.get(cid, 0)
-                fo.write(f"{cid}\t{ga}\t{gb}\t{cnt}\n")
-                total_rows += 1
+        try:
+            total_rows = export_jsonl(jsonl_path, constructs_path, out_path)
+        except (ValueError, OSError) as error:
+            sys.exit(f"Error: {error}")
         print(f"Exported {total_rows} rows to {out_path}")
         return
 

@@ -13,6 +13,8 @@ This directory contains a verified synthetic dataset for testing CrisprClamp.
 7. `R2.fastq.gz`: Paired-end Read 2 (9 reads, gzip compressed).
 8. `export_table.py`: Helper script to convert JSONL counts or binary count vectors (`counts.u64le`) into a TSV table.
 
+The JSONL exporter requires one unsigned integer count per construct, including explicit zeros. Missing, duplicate or unexpected IDs stop the export and leave any existing output table unchanged. Rows appear in reference order.
+
 ## Input Read Summary
 
 The 9 paired reads demonstrate all five CrisprClamp read classes:
